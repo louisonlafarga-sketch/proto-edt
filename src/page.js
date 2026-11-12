@@ -68,15 +68,20 @@ export default String.raw`<!doctype html>
       <label>Catégorie<select id="cat"></select></label>
       <label id="newCatWrap" class="hidden">Nom de la nouvelle catégorie<input id="newCat"></label>
       <label>Nom de l'espace de travail<input id="name"></label>
+      <label>Fichier de tâches (CSV, facultatif)<input id="fTasks" type="file" accept=".csv"></label>
+      <label>Documents (facultatif, plusieurs possibles, déposés au premier niveau)<input id="fDocs" type="file" multiple></label>
+      <label>Dossier à importer avec son contenu (facultatif)<input id="fFolder" type="file" webkitdirectory></label>
+      <p id="fFolders" class="hint"></p>
       <button id="btnOne">Créer l'espace</button>
       <div id="msgOne" class="msg" role="status"></div>
     </div>
 
     <div id="paneCsv" class="hidden">
-      <p class="hint">Fichier CSV avec deux colonnes : <b>categorie</b> et <b>espace_de_travail</b> (séparateur « ; » ou « , »). Une catégorie inconnue est créée avec le premier espace qui l'utilise.</p>
+      <p class="hint">Fichier CSV avec deux colonnes : <b>categorie</b> et <b>espace_de_travail</b> (séparateur « ; » ou « , »). Une catégorie inconnue est créée avec le premier espace qui l'utilise.<br>Colonnes facultatives : <b>taches_csv</b> (fichier de tâches), <b>documents</b> (fichiers déposés au premier niveau) et <b>dossiers</b> (dossiers importés avec leur contenu). Séparez plusieurs éléments par « | ». Indiquez des chemins Windows ou relatifs : l'outil les retrouve dans le <b>dossier racine</b> sélectionné ci-dessous.</p>
+      <label>Dossier racine des ressources (obligatoire si le CSV référence des fichiers)<input id="root" type="file" webkitdirectory></label>
       <input id="file" type="file" accept=".csv,text/csv">
       <div id="preview" class="hidden">
-        <div class="wrap"><table><thead><tr><th>Catégorie</th><th>Espace de travail</th><th>Statut</th></tr></thead><tbody id="pvBody"></tbody></table></div>
+        <div class="wrap"><table><thead><tr><th>Catégorie</th><th>Espace de travail</th><th>Statut</th><th>Contenu à importer</th></tr></thead><tbody id="pvBody"></tbody></table></div>
         <button id="btnRun">Créer les espaces</button>
         <p id="progress" class="hint"></p>
       </div>
@@ -167,6 +172,86 @@ async function createSpace(name, id, newCat) {
   return call({ target:"main.project.Create", identification:ident() }, data);
 }
 
+function rawurl(s) { return encodeURIComponent(s).replace(/[!'()*]/g, function (c) { return "%" + c.charCodeAt(0).toString(16).toUpperCase(); }); }
+async function uploadCall(header, data, file) {
+  header.api_version = "1.2"; header.app_token = S.app; header.token = S.token; header.msg_key = String(Date.now());
+  for (var i = 0; i < 3; i++) {
+    var r = await fetch("/api/upload", { method:"POST", headers:{ "content-type":"application/octet-stream", "x-wimi-wapi":rawurl(JSON.stringify({ header:header, body:{ data:data } })) }, body:file });
+    var j; try { j = await r.json(); } catch (e) { throw new Error("Réponse illisible (HTTP " + r.status + ")"); }
+    var er = j && j.body && j.body.error;
+    if (er && er.id === 429 && i < 2) { await sleep(2500); continue; }
+    if (er) throw new Error(errText(er));
+    return j;
+  }
+}
+function getPid(j) {
+  var p = j && j.body && j.body.data && j.body.data.project;
+  var id = p && (p.id != null ? p.id : p.project_id);
+  if (id == null) throw new Error("Identifiant de l'espace introuvable, champs reçus : " + (p ? Object.keys(p).join(", ") : "aucun"));
+  return id;
+}
+function dirname(p) { var i = p.lastIndexOf("/"); return i < 0 ? "" : p.slice(0, i); }
+// false : on envoie à CreateDirectoryTree les chemins relatifs des fichiers ; true : ceux des dossiers
+var TREE_SENDS_DIRS = false;
+
+async function runAssets(pid, a) {
+  var out = { parts:[], problems:[] }, base = { account_id:S.accId, user_id:S.userId, project_id:pid };
+  if (a.tasks) {
+    try {
+      var j = await uploadCall({ target:"task.tlist.ImportFromCSV", identification:base }, { name:a.tasks.name, size:a.tasks.size }, a.tasks);
+      var d = (j.body && j.body.data) || {};
+      out.parts.push((d.tasks ? d.tasks.length : 0) + " tâche(s)");
+      if (d.success === false || (d.errors && d.errors.length)) out.problems.push("Import des tâches : " + JSON.stringify(d.errors || d).slice(0, 300));
+    } catch (e) { out.problems.push("Import des tâches : " + e.message); }
+    await sleep(700);
+  }
+  var n = 0;
+  for (var i = 0; i < a.docs.length; i++) {
+    try { await uploadCall({ target:"document.file.Upload", identification:base }, { name:a.docs[i].name, size:a.docs[i].size, conflict_rename:true }, a.docs[i]); n++; }
+    catch (e) { out.problems.push("Document " + a.docs[i].name + " : " + e.message); }
+    await sleep(700);
+  }
+  if (a.docs.length) out.parts.push(n + "/" + a.docs.length + " document(s)");
+  for (var f = 0; f < a.folders.length; f++) {
+    var fo = a.folders[f], m = 0;
+    try {
+      var paths = fo.entries.map(function (e) { return e.rel; });
+      if (TREE_SENDS_DIRS) { var u = {}; paths.forEach(function (p) { u[dirname(p)] = 1; }); paths = Object.keys(u).filter(Boolean); }
+      var t = await call({ target:"document.directory.CreateDirectoryTree", identification:{ account_id:S.accId, user_id:S.userId, project_id:pid, relative_path_list:paths } }, {});
+      var list = (t.body && t.body.data && t.body.data.files_extended_data) || [], map = {};
+      list.forEach(function (it) {
+        var pth = it.path != null ? it.path : (it.relative_path != null ? it.relative_path : it.name);
+        var di = it.dir_id != null ? it.dir_id : it.id;
+        if (pth == null || di == null) throw new Error("Format inattendu, champs reçus : " + Object.keys(it).join(", "));
+        map[String(pth).replace(/\\/g, "/").replace(/\/+$/, "")] = di;
+      });
+      for (var k = 0; k < fo.entries.length; k++) {
+        var en = fo.entries[k], did = map[en.rel] != null ? map[en.rel] : map[dirname(en.rel)];
+        try {
+          if (did == null) throw new Error("dossier de destination introuvable");
+          await uploadCall({ target:"document.file.Upload", identification:{ account_id:S.accId, user_id:S.userId, project_id:pid, dir_id:did } }, { name:en.file.name, size:en.file.size, conflict_rename:true }, en.file);
+          m++;
+        } catch (e2) { out.problems.push("Fichier " + en.rel + " : " + e2.message); }
+        await sleep(700);
+      }
+    } catch (e) { out.problems.push("Dossier " + fo.name + " : " + e.message); }
+    out.parts.push("dossier " + fo.name + " (" + m + "/" + fo.entries.length + " fichiers)");
+  }
+  return out;
+}
+
+S.f = { tasks:null, docs:[], folders:[] };
+function showFolders() {
+  $("fFolders").textContent = S.f.folders.length ? "Dossiers ajoutés : " + S.f.folders.map(function (f) { return f.name + " (" + f.entries.length + " fichiers)"; }).join(", ") + ". Sélectionnez un autre dossier pour en ajouter." : "";
+}
+$("fTasks").onchange = function () { S.f.tasks = this.files[0] || null; };
+$("fDocs").onchange = function () { S.f.docs = Array.prototype.slice.call(this.files); };
+$("fFolder").onchange = function () {
+  var fl = Array.prototype.slice.call(this.files); if (!fl.length) return;
+  S.f.folders.push({ name:fl[0].webkitRelativePath.split("/")[0], entries:fl.map(function (f) { return { rel:f.webkitRelativePath, file:f }; }) });
+  this.value = ""; showFolders();
+};
+
 $("btnOne").onclick = async function () {
   var btn = this; clr("msgOne");
   var name = $("name").value.trim(), sel = $("cat").value, nc = $("newCat").value.trim();
@@ -174,9 +259,18 @@ $("btnOne").onclick = async function () {
   if (sel === "__new__" && !nc) { msg("msgOne", "ko", "Indiquez le nom de la nouvelle catégorie."); return; }
   btn.disabled = true;
   try {
-    await createSpace(name, sel === "__new__" ? 0 : sel, sel === "__new__" ? nc : "");
+    var j = await createSpace(name, sel === "__new__" ? 0 : sel, sel === "__new__" ? nc : "");
     if (sel === "__new__") await loadCats();
-    msg("msgOne", "ok", "Espace « " + name + " » créé."); $("name").value = "";
+    var text = "Espace « " + name + " » créé.", probs = [];
+    if (S.f.tasks || S.f.docs.length || S.f.folders.length) {
+      try {
+        var o = await runAssets(getPid(j), S.f);
+        if (o.parts.length) text += " " + o.parts.join(", ") + ".";
+        probs = o.problems;
+      } catch (e2) { probs = [e2.message]; }
+    }
+    msg("msgOne", probs.length ? "ko" : "ok", text + (probs.length ? " Problèmes : " + probs.join(" ; ") : ""));
+    $("name").value = ""; $("fTasks").value = ""; $("fDocs").value = ""; S.f = { tasks:null, docs:[], folders:[] }; showFolders();
   } catch (e) { msg("msgOne", "ko", "Échec de la création : " + e.message); }
   btn.disabled = false;
 };
@@ -202,30 +296,86 @@ function col(headers, names) {
   return -1;
 }
 
+S.rows = null; S.idx = null; S.root = null;
+function pnorm(s) { return String(s || "").trim().replace(/^"|"$/g, "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(); }
+function baseName(p) { return p.slice(p.lastIndexOf("/") + 1); }
+function splitList(s) { return String(s || "").split("|").map(function (x) { return x.trim(); }).filter(Boolean); }
+function findFile(cell) {
+  var p = pnorm(cell), best = null, byBase = [];
+  S.root.files.forEach(function (e) {
+    if (p === e.key || p.slice(-(e.key.length + 1)) === "/" + e.key) { if (!best || e.key.length > best.key.length) best = e; }
+    if (baseName(e.key) === baseName(p)) byBase.push(e);
+  });
+  return best || (byBase.length === 1 ? byBase[0] : null);
+}
+function findFolder(cell) {
+  var p = pnorm(cell), dirs = {}, best = null, byBase = [], sub;
+  S.root.files.forEach(function (e) { var parts = e.rel.split("/"); for (var i = 1; i < parts.length; i++) { var d = parts.slice(0, i).join("/"); dirs[d.toLowerCase()] = d; } });
+  Object.keys(dirs).forEach(function (k) {
+    if (p === k || p.slice(-(k.length + 1)) === "/" + k) { if (best === null || k.length > best.length) best = k; }
+    if (baseName(k) === baseName(p)) byBase.push(k);
+  });
+  var key = best !== null ? best : (byBase.length === 1 ? byBase[0] : null);
+  if (key !== null) sub = dirs[key];
+  else if (baseName(p) === S.root.name.toLowerCase()) sub = "";
+  else return null;
+  var name = sub ? baseName(sub) : S.root.name, prefix = sub ? sub.toLowerCase() + "/" : "";
+  return { name:name, entries:S.root.files.filter(function (e) { return !prefix || e.key.indexOf(prefix) === 0; })
+    .map(function (e) { return { rel:name + "/" + (sub ? e.rel.slice(sub.length + 1) : e.rel), file:e.file }; }) };
+}
+
+$("root").onchange = function () {
+  var fl = Array.prototype.slice.call(this.files);
+  S.root = fl.length ? { name:fl[0].webkitRelativePath.split("/")[0], files:fl.map(function (f) {
+    var r = f.webkitRelativePath.split("/").slice(1).join("/"); return { rel:r, key:r.toLowerCase(), file:f }; }) } : null;
+  buildPlan();
+};
+
+function buildPlan() {
+  if (!S.rows) return;
+  var I = S.idx, body = $("pvBody"), seen = {};
+  body.innerHTML = "";
+  S.plan = S.rows.slice(1).map(function (r) {
+    var g = function (i) { return i >= 0 ? (r[i] || "").trim() : ""; };
+    var p = { cat:g(I.c), name:g(I.e), a:{ tasks:null, docs:[], folders:[] }, missing:[], content:[] };
+    var t = g(I.t), ds = splitList(g(I.d)), fs = splitList(g(I.f));
+    if (t || ds.length || fs.length) {
+      if (!S.root) p.missing.push("sélectionnez le dossier racine");
+      else {
+        if (t) { var e = findFile(t); if (e) { p.a.tasks = e.file; p.content.push("tâches"); } else p.missing.push("tâches : " + t); }
+        ds.forEach(function (x) { var e2 = findFile(x); if (e2) p.a.docs.push(e2.file); else p.missing.push("document : " + x); });
+        if (ds.length) p.content.push(p.a.docs.length + "/" + ds.length + " doc(s)");
+        fs.forEach(function (x) { var f2 = findFolder(x); if (f2) p.a.folders.push(f2); else p.missing.push("dossier : " + x); });
+        if (fs.length) p.content.push(p.a.folders.length + "/" + fs.length + " dossier(s)");
+      }
+    }
+    var k = norm(p.cat), st;
+    if (!p.name) st = "Ignorée : nom d'espace vide";
+    else if (!k) st = "Sans catégorie";
+    else if (S.map[k]) st = "Catégorie existante";
+    else if (seen[k]) st = "Nouvelle catégorie (créée par une ligne précédente)";
+    else { st = "Nouvelle catégorie"; seen[k] = 1; }
+    var tr = document.createElement("tr"); cell(tr, p.cat); cell(tr, p.name); cell(tr, st);
+    cell(tr, p.content.join(", ") + (p.missing.length ? " ⚠ introuvable : " + p.missing.join(" ; ") : ""), p.missing.length ? "ko" : "");
+    body.appendChild(tr);
+    return p;
+  });
+  var n = S.plan.filter(function (p) { return p.name; }).length;
+  $("btnRun").textContent = "Créer " + n + " espace(s)"; $("progress").textContent = ""; $("preview").className = "";
+}
+
 $("file").onchange = function () {
-  clr("msgCsv"); $("preview").className = "hidden"; $("resWrap").className = "hidden";
+  clr("msgCsv"); $("preview").className = "hidden"; $("resWrap").className = "hidden"; S.rows = null;
   var f = this.files[0]; if (!f) return;
   var rd = new FileReader();
   rd.onload = function () {
     var rows = parseCSV(String(rd.result));
     if (rows.length < 2) { msg("msgCsv", "ko", "Fichier vide ou sans ligne de données."); return; }
-    var ci = col(rows[0], ["categorie", "category"]), ei = col(rows[0], ["espace_de_travail", "espace_travail", "espace", "workspace"]);
-    if (ci < 0 || ei < 0) { msg("msgCsv", "ko", "Colonnes introuvables : le fichier doit contenir « categorie » et « espace_de_travail »."); return; }
-    S.plan = rows.slice(1).map(function (r) { return { cat:(r[ci] || "").trim(), name:(r[ei] || "").trim() }; });
-    var body = $("pvBody"); body.innerHTML = "";
-    var seen = {};
-    S.plan.forEach(function (p) {
-      var k = norm(p.cat), st;
-      if (!p.name) st = "Ignorée : nom d'espace vide";
-      else if (!k) st = "Sans catégorie";
-      else if (S.map[k]) st = "Catégorie existante";
-      else if (seen[k]) st = "Nouvelle catégorie (créée par une ligne précédente)";
-      else { st = "Nouvelle catégorie"; seen[k] = 1; }
-      p.status = st;
-      var tr = document.createElement("tr"); cell(tr, p.cat); cell(tr, p.name); cell(tr, st); body.appendChild(tr);
-    });
-    var n = S.plan.filter(function (p) { return p.name; }).length;
-    $("btnRun").textContent = "Créer " + n + " espace(s)"; $("progress").textContent = ""; $("preview").className = "";
+    var h = rows[0];
+    var I = { c:col(h, ["categorie", "category"]), e:col(h, ["espace_de_travail", "espace_travail", "espace", "workspace"]),
+      t:col(h, ["taches_csv", "taches", "tasks_csv"]), d:col(h, ["documents", "document", "docs"]), f:col(h, ["dossiers", "dossier", "folders"]) };
+    if (I.c < 0 || I.e < 0) { msg("msgCsv", "ko", "Colonnes introuvables : le fichier doit contenir « categorie » et « espace_de_travail »."); return; }
+    S.rows = rows; S.idx = I; buildPlan();
   };
   rd.readAsText(f, "utf-8");
 };
@@ -235,16 +385,24 @@ $("btnRun").onclick = async function () {
   var body = $("resBody"); body.innerHTML = ""; $("resWrap").className = ""; S.errors = [];
   var todo = S.plan.filter(function (p) { return p.name; }), blocked = {}, ok = 0;
   for (var i = 0; i < todo.length; i++) {
-    var p = todo[i], k = norm(p.cat), tr = document.createElement("tr");
+    var p = todo[i], k = norm(p.cat), tr = document.createElement("tr"), probs = p.missing.map(function (m) { return "Introuvable - " + m; });
     $("progress").textContent = "Traitement " + (i + 1) + " / " + todo.length + "...";
-    var res = "Créé", cls = "ok";
+    var res = "Créé", cls = "ok", j = null;
     try {
       if (k && blocked[k]) throw new Error("Catégorie créée mais identifiant introuvable : ligne non traitée.");
       if (k && !S.map[k]) {
-        await createSpace(p.name, 0, p.cat); await loadCats();
+        j = await createSpace(p.name, 0, p.cat); await loadCats();
         if (!S.map[k]) { blocked[k] = true; res = "Créé (catégorie créée mais identifiant introuvable pour les lignes suivantes)"; }
-      } else await createSpace(p.name, k ? S.map[k] : 0, "");
+      } else j = await createSpace(p.name, k ? S.map[k] : 0, "");
       ok++;
+      if (p.a.tasks || p.a.docs.length || p.a.folders.length) {
+        try {
+          var o = await runAssets(getPid(j), p.a);
+          if (o.parts.length) res += " - " + o.parts.join(", ");
+          probs = probs.concat(o.problems);
+        } catch (e3) { probs.push(e3.message); }
+      }
+      if (probs.length) { cls = "ko"; res += " - Problèmes : " + probs.join(" ; "); probs.forEach(function (pb) { S.errors.push({ cat:p.cat, name:p.name, err:pb }); }); }
     } catch (e) { res = "Erreur : " + e.message; cls = "ko"; S.errors.push({ cat:p.cat, name:p.name, err:e.message }); }
     cell(tr, p.cat); cell(tr, p.name); cell(tr, res, cls); body.appendChild(tr);
     await sleep(700);
